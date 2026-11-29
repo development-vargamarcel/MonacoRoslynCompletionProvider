@@ -12,12 +12,7 @@ namespace MonacoRoslynCompletionProvider
         /// <summary>
         /// True when <paramref name="name"/> can be used as a C# identifier (a leading '@' is allowed for verbatim identifiers).
         /// </summary>
-        public static bool IsValidIdentifier(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return false;
-            var identifier = name[0] == '@' ? name.Substring(1) : name;
-            return Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(identifier);
-        }
+        public static bool IsValidIdentifier(string name) => LanguageSupport.IsValidIdentifier(name, LanguageNames.CSharp);
 
         public static async Task<CodeActionResult> Provide(Document document, int position, string newName, CancellationToken cancellationToken)
         {

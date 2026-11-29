@@ -4,5 +4,8 @@ namespace MonacoRoslynCompletionProvider.Api
     {
         string Code { get; }
         string[] Assemblies { get; }
+
+        /// <summary>"csharp" (default) or "vb".</summary>
+        string Language => null;
     }
 }

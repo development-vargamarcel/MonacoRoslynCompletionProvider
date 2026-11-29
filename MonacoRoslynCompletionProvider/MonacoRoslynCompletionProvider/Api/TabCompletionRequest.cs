@@ -18,5 +18,15 @@
 
         public virtual string[] Assemblies { get; set; }
 
+        /// <summary>"csharp" (default) or "vb". Monaco language ids and Roslyn language names are both accepted.</summary>
+        public virtual string Language { get; set; }
+
+        /// <summary>
+        /// The character that triggered completion (LSP <c>CompletionContext.triggerCharacter</c>), or null when the user
+        /// invoked completion explicitly. When set, the server asks Roslyn whether that character should open the list
+        /// (e.g. "." always does, a space only after "new") and returns nothing otherwise.
+        /// </summary>
+        public virtual string TriggerCharacter { get; set; }
+
     }
 }

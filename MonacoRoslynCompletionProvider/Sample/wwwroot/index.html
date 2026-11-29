@@ -4,15 +4,21 @@
     <meta charset="UTF-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Monaco Roslyn C# Code Completion Sample</title>
-    <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+    <title>Monaco Roslyn C# and VB Code Completion Sample</title>
+    <script src="https://cdn.jsdelivr.net/npm/axios@1.7.9/dist/axios.min.js"></script>
     <link rel="stylesheet" href="style.css">
     <!-- Add FontAwesome or similar for icons if needed, but keeping it simple for now -->
 </head>
 <body>
     <header>
         <h2>Monaco Editor Sample</h2>
-        <button id="theme-toggle" class="btn">Dark Mode</button>
+        <div class="header-actions">
+            <select id="language-select" class="btn" aria-label="Language">
+                <option value="csharp">C#</option>
+                <option value="vb">Visual Basic</option>
+            </select>
+            <button id="theme-toggle" class="btn">Dark Mode</button>
+        </div>
     </header>
 
     <div id="container"></div>
@@ -40,14 +46,29 @@
 
         require(['vs/editor/editor.main'], function () {
 
-            // Initialize the provider
+            // Initialize the providers (one per language, same backend)
             const provider = registerCsharpProvider();
+            const vbProvider = registerVbProvider();
+            const providers = [provider, vbProvider];
+
+            // One model per language so switching keeps each buffer.
+            const models = {
+                csharp: monaco.editor.createModel("using System;\n\npublic class MyClass\n{\n\tpublic static void MyMethod(int value)\n\t{\n\t\tGuid.\n\t}\n}", 'csharp'),
+                vb: monaco.editor.createModel("Imports System\n\nPublic Class MyClass1\n\tPublic Shared Sub MyMethod(value As Integer)\n\t\tConsole.\n\tEnd Sub\nEnd Class\n", 'vb')
+            };
 
             var editor = monaco.editor.create(document.getElementById('container'), {
-                value: "using System;\n\npublic class MyClass\n{\n\tpublic static void MyMethod(int value)\n\t{\n\t\tGuid.\n\t}\n}",
-                language: 'csharp',
+                model: models.csharp,
                 theme: 'vs-light',
                 automaticLayout: true // Use automatic layout instead of manual resize listener
+            });
+
+            const languageSelect = document.getElementById('language-select');
+            languageSelect.addEventListener('change', () => {
+                const model = models[languageSelect.value];
+                editor.setModel(model);
+                onValidationComplete(monaco.editor.getModelMarkers({ resource: model.uri }), model);
+                editor.focus();
             });
 
             // --- UX Implementation ---
@@ -74,13 +95,15 @@
 
             // Hook into Provider Events
             const loadingIndicator = document.getElementById('loading-indicator');
-            provider.onLoading = (isLoading) => {
-                loadingIndicator.style.display = isLoading ? 'inline-block' : 'none';
+            const setLoading = () => {
+                const busy = providers.some(p => p.pendingRequests > 0);
+                loadingIndicator.style.display = busy ? 'inline-block' : 'none';
             };
+            providers.forEach(p => p.onLoading = setLoading);
 
             const validationStatus = document.getElementById('validation-status');
 
-            provider.onError = (message) => {
+            const onError = (message) => {
                 validationStatus.innerText = message;
                 validationStatus.classList.add('has-issues');
                 // Auto-clear after 5 seconds if no new validation comes in
@@ -92,7 +115,10 @@
                 }, 5000);
             };
 
-            provider.onValidationComplete = (markers) => {
+            providers.forEach(p => p.onError = onError);
+
+            const onValidationComplete = (markers, model) => {
+                if (model && model !== editor.getModel()) return; // another language's buffer
                 const errors = markers.filter(m => m.severity === monaco.MarkerSeverity.Error).length;
                 const warnings = markers.filter(m => m.severity === monaco.MarkerSeverity.Warning).length;
 
@@ -105,6 +131,7 @@
                 }
                 validationStatus.innerText = text;
             };
+            providers.forEach(p => p.onValidationComplete = onValidationComplete);
 
         });
     </script>

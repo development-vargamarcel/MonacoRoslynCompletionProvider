@@ -37,18 +37,23 @@ namespace MonacoRoslynCompletionProvider
             var types = invocation.ArgumentTypes;
             ISymbol throughSymbol = null;
             ISymbol throughType = null;
-            var methodGroup = invocation.SemanticModel.GetMemberGroup(invocation.Receiver).OfType<IMethodSymbol>();
-
-            if (invocation.Receiver is MemberAccessExpressionSyntax memberAccess)
+            IEnumerable<IMethodSymbol> methodGroup = invocation.SemanticModel.GetMemberGroup(invocation.Receiver).OfType<IMethodSymbol>().ToArray();
+            if (!methodGroup.Any() && !(invocation.Receiver is ExpressionSyntax) && invocation.ThroughExpression == null)
             {
-                var throughExpression = memberAccess.Expression;
+                // VB doesn't report a member group for "New T(" / attributes: offer T's constructors.
+                var type = invocation.SemanticModel.GetTypeInfo(invocation.Receiver, cancellationToken).Type as INamedTypeSymbol;
+                methodGroup = type?.InstanceConstructors ?? Enumerable.Empty<IMethodSymbol>();
+            }
+
+            var throughExpression = invocation.ThroughExpression;
+            if (throughExpression != null)
+            {
                 var typeInfo = semanticModel.GetTypeInfo(throughExpression, cancellationToken);
                 throughSymbol = invocation.SemanticModel.GetSpeculativeSymbolInfo(invocation.Position, throughExpression, SpeculativeBindingOption.BindAsExpression).Symbol;
                 throughType = invocation.SemanticModel.GetSpeculativeTypeInfo(invocation.Position, throughExpression, SpeculativeBindingOption.BindAsTypeOrNamespace).Type;
 
                 var includeInstance = (throughSymbol != null && !(throughSymbol is ITypeSymbol)) ||
-                    throughExpression is LiteralExpressionSyntax ||
-                    throughExpression is TypeOfExpressionSyntax;
+                    invocation.ThroughIsLiteralOrTypeOf;
 
                 var includeStatic = (throughSymbol is INamedTypeSymbol) || throughType != null;
 
@@ -59,7 +64,7 @@ namespace MonacoRoslynCompletionProvider
                 }
                 methodGroup = methodGroup.Where(m => (m.IsStatic && includeStatic) || (!m.IsStatic && includeInstance));
             }
-            else if (invocation.Receiver is SimpleNameSyntax && invocation.IsInStaticContext)
+            else if (invocation.ReceiverIsSimpleName && invocation.IsInStaticContext)
             {
                 methodGroup = methodGroup.Where(m => m.IsStatic || m.MethodKind == MethodKind.LocalFunction);
             }
