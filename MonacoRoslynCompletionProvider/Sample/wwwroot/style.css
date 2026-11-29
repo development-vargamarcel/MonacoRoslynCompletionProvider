@@ -35,6 +35,12 @@ body.dark-theme header {
     border-bottom: 1px solid #333;
 }
 
+.header-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
 header h2 {
     margin: 0;
     font-size: 1.2rem;

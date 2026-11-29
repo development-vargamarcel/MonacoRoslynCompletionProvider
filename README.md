@@ -1,6 +1,6 @@
 # MonacoRoslynCompletionProvider
 
-Provides C# intellisense (completion, hover, signature help, code check) for Monaco Editor using Roslyn.
+Provides C# and Visual Basic intellisense (completion, hover, signature help, code check, formatting, go to definition, rename) for Monaco Editor using Roslyn.
 
 ## Features
 
@@ -9,6 +9,22 @@ Provides C# intellisense (completion, hover, signature help, code check) for Mon
 - **Signature Help**: Parameter info when typing methods.
 - **Code Check**: Live diagnostics (errors, warnings) as you type.
 - **Dynamic Compilation**: Compiles code in-memory using Roslyn.
+- **Visual Basic**: Send `"Language": "vb"` (or call `registerVbProvider()` in the browser) for the same features in VB.
+
+## Performance
+
+Editors send the whole buffer with every request, and several requests arrive per keystroke. Like OmniSharp and
+csharp-ls keep open documents, each workspace keeps recent document versions:
+
+- Requests with the same text share one parsed tree, compilation, diagnostics list and completion list
+  (completion resolve no longer recomputes the list).
+- A new version is applied as a text change to the closest cached version, so Roslyn re-parses incrementally.
+- Diagnostics after an edit inside a method body re-analyze only that member and carry the rest over
+  (`IncrementalDiagnostics`, checked against full compilation by a randomized test).
+- Framework references are created once per process and shared by every workspace.
+- The browser cancels stale requests, and completion skips trigger characters Roslyn would ignore.
+
+`Benchmarks/` is a reproducible editor-like benchmark: `dotnet run -c Release --project Benchmarks`.
 
 ## Architecture
 
@@ -43,7 +59,11 @@ Provides C# intellisense (completion, hover, signature help, code check) for Mon
 
 - The backend runs on the same machine/network as the frontend access.
 - Assemblies for reference are loaded from the machine running the backend.
-- Security: The `CompletionWorkspace` allows execution of arbitrary code during compilation (e.g. analyzers) and loads assemblies. **Do not expose this service publicly without sandboxing.**
+- Security: the browser chooses which assemblies to reference. Set `CompletionServiceOptions.AllowedAssemblyDirectories`
+  (the sample allows only the .NET runtime folder and its own folder; configure more under `Completion` in
+  `appsettings.json`). Workspaces are bounded (`MaxWorkspaces`) and expire when idle (`WorkspaceIdleTimeout`), and
+  request size can be capped (`MaxCodeLength`, `MaxAssembliesPerRequest`). Code is compiled but never executed;
+  still, treat a public deployment with care (no authentication or rate limiting is included).
 
 ## Recent Refactoring
 

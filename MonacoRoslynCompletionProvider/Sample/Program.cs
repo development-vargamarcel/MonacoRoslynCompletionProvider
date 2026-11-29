@@ -4,7 +4,21 @@ using MonacoRoslynCompletionProvider.Api;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton<ICompletionService, CompletionService>();
+
+// The browser chooses which assemblies to reference, so only allow paths from known directories (by default the
+// .NET runtime and this app's own folder) instead of any file on the server. Override in appsettings.json under
+// "Completion" (see CompletionServiceOptions for every setting).
+var completionOptions = new CompletionServiceOptions { MaxCodeLength = 4_000_000 };
+builder.Configuration.GetSection("Completion").Bind(completionOptions);
+completionOptions.AllowedAssemblyDirectories = new[]
+    {
+        Path.GetDirectoryName(typeof(object).Assembly.Location)!,
+        AppContext.BaseDirectory
+    }
+    .Concat(builder.Configuration.GetSection("Completion:AllowedAssemblyDirectories").Get<string[]>() ?? Array.Empty<string>())
+    .ToList();
+builder.Services.AddSingleton<ICompletionService>(sp =>
+    new CompletionService(sp.GetRequiredService<ILogger<CompletionService>>(), completionOptions));
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 

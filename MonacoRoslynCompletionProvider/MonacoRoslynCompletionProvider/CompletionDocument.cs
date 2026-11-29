@@ -14,36 +14,57 @@ namespace MonacoRoslynCompletionProvider
         public SemanticModel SemanticModel { get; }
         public ImmutableArray<Diagnostic> Diagnostics { get; }
 
-        internal CompletionDocument(Document document, SemanticModel semanticModel, ImmutableArray<Diagnostic> diagnostics)
+        private readonly DocumentSnapshot _snapshot;
+
+        internal CompletionDocument(Document document, SemanticModel semanticModel, ImmutableArray<Diagnostic> diagnostics, DocumentSnapshot snapshot = null)
         {
             Document = document;
             SemanticModel = semanticModel;
             Diagnostics = diagnostics;
+            _snapshot = snapshot;
         }
 
-        public Task<HoverInfoResult> GetHoverInformation(int position, CancellationToken cancellationToken)
+        public async Task<HoverInfoResult> GetHoverInformation(int position, CancellationToken cancellationToken)
         {
-            return HoverInformationProvider.Provide(Document, position, SemanticModel, cancellationToken);
+            return await HoverInformationProvider.Provide(Document, position, await GetSemanticModelAsync(cancellationToken), cancellationToken);
+        }
+
+        private async Task<SemanticModel> GetSemanticModelAsync(CancellationToken cancellationToken)
+        {
+            if (SemanticModel != null) return SemanticModel;
+            if (_snapshot != null) return await _snapshot.GetSemanticModelAsync(cancellationToken);
+            return await Document.GetSemanticModelAsync(cancellationToken);
         }
 
         public Task<TabCompletionResult[]> GetTabCompletion(int position, CancellationToken cancellationToken)
+            => GetTabCompletion(position, null, cancellationToken);
+
+        public Task<TabCompletionResult[]> GetTabCompletion(int position, string triggerCharacter, CancellationToken cancellationToken)
         {
-            return TabCompletionProvider.Provide(Document, position, cancellationToken);
+            return TabCompletionProvider.Provide(Document, position, triggerCharacter, _snapshot, cancellationToken);
         }
 
         public Task<TabCompletionResult> GetCompletionResolve(int position, string suggestion, CancellationToken cancellationToken)
+            => GetCompletionResolve(position, suggestion, null, cancellationToken);
+
+        public Task<TabCompletionResult> GetCompletionResolve(int position, string suggestion, string triggerCharacter, CancellationToken cancellationToken)
         {
-            return TabCompletionProvider.ProvideDescription(Document, position, suggestion, cancellationToken);
+            return TabCompletionProvider.ProvideDescription(Document, position, suggestion, triggerCharacter, _snapshot, cancellationToken);
         }
 
         public async Task<CodeCheckResult[]> GetCodeCheckResults(CancellationToken cancellationToken)
         {
+            // Documents from a workspace share (and incrementally update) diagnostics through their snapshot.
+            if (_snapshot != null && Diagnostics.IsDefaultOrEmpty)
+            {
+                return await _snapshot.GetCodeCheckResultsAsync(cancellationToken);
+            }
             return await CodeCheckProvider.Provide(Diagnostics, Document, cancellationToken);
         }
 
-        public Task<SignatureHelpResult> GetSignatureHelp(int position, CancellationToken cancellationToken)
+        public async Task<SignatureHelpResult> GetSignatureHelp(int position, CancellationToken cancellationToken)
         {
-            return SignatureHelpProvider.Provide(Document, position, SemanticModel, cancellationToken);
+            return await SignatureHelpProvider.Provide(Document, position, await GetSemanticModelAsync(cancellationToken), cancellationToken);
         }
 
         public Task<CodeActionResult[]> GetCodeFormatting(CodeFormatRequest request, CancellationToken cancellationToken)

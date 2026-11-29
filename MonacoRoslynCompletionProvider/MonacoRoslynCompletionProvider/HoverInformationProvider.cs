@@ -19,8 +19,22 @@ namespace MonacoRoslynCompletionProvider
             var syntaxRoot = await document.GetSyntaxRootAsync(cancellationToken);
             var token = syntaxRoot.FindToken(position);
             var expressionNode = token.Parent;
+            if (expressionNode == null) return null;
 
             ISymbol symbol = null;
+
+            if (document.Project.Language != LanguageNames.CSharp)
+            {
+                // Language-neutral lookup (used for VB): declarations first, then references, then types.
+                symbol = semanticModel.GetDeclaredSymbol(expressionNode, cancellationToken);
+                if (symbol == null)
+                {
+                    var info = semanticModel.GetSymbolInfo(expressionNode, cancellationToken);
+                    symbol = info.Symbol ?? info.CandidateSymbols.FirstOrDefault() ?? semanticModel.GetTypeInfo(expressionNode, cancellationToken).Type;
+                }
+                if (symbol is IErrorTypeSymbol) symbol = null;
+                return Build(symbol, expressionNode);
+            }
 
             switch (expressionNode)
             {
@@ -63,6 +77,11 @@ namespace MonacoRoslynCompletionProvider
                     break;
             }
 
+            return Build(symbol, expressionNode);
+        }
+
+        private static HoverInfoResult Build(ISymbol symbol, SyntaxNode expressionNode)
+        {
             if (symbol != null)
             {
                 var location = expressionNode.GetLocation();

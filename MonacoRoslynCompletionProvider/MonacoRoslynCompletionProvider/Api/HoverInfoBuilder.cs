@@ -43,7 +43,7 @@ namespace MonacoRoslynCompletionProvider.Api
         {
             var sb = new StringBuilder();
 
-            sb.AppendLine("```csharp");
+            sb.AppendLine(symbol.Language == LanguageNames.VisualBasic ? "```vb" : "```csharp");
             sb.AppendLine(symbol.ToDisplayString(DisplayFormat));
             sb.AppendLine("```");
 

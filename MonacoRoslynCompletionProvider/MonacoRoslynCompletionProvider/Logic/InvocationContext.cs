@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using VB = Microsoft.CodeAnalysis.VisualBasic.Syntax;
 
 namespace MonacoRoslynCompletionProvider.Logic
 {
@@ -16,6 +17,11 @@ namespace MonacoRoslynCompletionProvider.Logic
             var tree = await document.GetSyntaxTreeAsync(cancellationToken);
             var root = await tree.GetRootAsync(cancellationToken);
             var node = root.FindToken(position).Parent;
+
+            if (document.Project.Language == LanguageNames.VisualBasic)
+            {
+                return await GetVisualBasicInvocation(document, node, position, cancellationToken);
+            }
 
             while (node != null)
             {
@@ -42,6 +48,73 @@ namespace MonacoRoslynCompletionProvider.Logic
 
             return null;
         }
+
+        private static async Task<InvocationContext> GetVisualBasicInvocation(Document document, SyntaxNode node, int position, CancellationToken cancellationToken)
+        {
+            for (; node != null; node = node.Parent)
+            {
+                VB.ArgumentListSyntax argumentList = null;
+                SyntaxNode receiver = null;
+                switch (node)
+                {
+                    case VB.InvocationExpressionSyntax invocation when invocation.Expression != null:
+                        argumentList = invocation.ArgumentList;
+                        receiver = invocation.Expression;
+                        break;
+                    case VB.ObjectCreationExpressionSyntax creation:
+                        argumentList = creation.ArgumentList;
+                        receiver = creation;
+                        break;
+                    case VB.AttributeSyntax attribute:
+                        argumentList = attribute.ArgumentList;
+                        receiver = attribute;
+                        break;
+                }
+
+                // VB argument lists are parenthesized: the caret must be after "(" and not after ")".
+                if (argumentList != null && position > argumentList.OpenParenToken.SpanStart &&
+                    (argumentList.CloseParenToken.IsMissing || position <= argumentList.CloseParenToken.SpanStart))
+                {
+                    var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
+                    var arguments = argumentList.Arguments;
+                    return new InvocationContext(semanticModel, position, receiver,
+                        arguments.Select(a => a.GetExpression() is { } e ? semanticModel.GetTypeInfo(e, cancellationToken) : default).ToArray(),
+                        arguments.GetSeparators().ToArray())
+                    {
+                        IsInStaticContext = IsStaticContext(semanticModel, position)
+                    };
+                }
+
+                if (node is VB.StatementSyntax && !(node is VB.ExecutableStatementSyntax)) break;
+            }
+            return null;
+        }
+
+        private InvocationContext(SemanticModel semModel, int position, SyntaxNode receiver, IEnumerable<TypeInfo> argumentTypes, IEnumerable<SyntaxToken> separators)
+        {
+            SemanticModel = semModel;
+            Position = position;
+            Receiver = receiver;
+            ArgumentTypes = argumentTypes;
+            Separators = separators;
+        }
+
+        /// <summary>
+        /// For a member access receiver (<c>a.B(</c>), the expression before the dot; otherwise null.
+        /// </summary>
+        public SyntaxNode ThroughExpression => Receiver switch
+        {
+            MemberAccessExpressionSyntax cs => cs.Expression,
+            VB.MemberAccessExpressionSyntax vb => vb.Expression,
+            _ => null
+        };
+
+        /// <summary>True when <see cref="ThroughExpression"/> is a literal or a typeof/GetType expression (instance members apply).</summary>
+        public bool ThroughIsLiteralOrTypeOf => ThroughExpression is LiteralExpressionSyntax || ThroughExpression is TypeOfExpressionSyntax
+            || ThroughExpression is VB.LiteralExpressionSyntax || ThroughExpression is VB.GetTypeExpressionSyntax;
+
+        /// <summary>True when the receiver is a bare (unqualified) name.</summary>
+        public bool ReceiverIsSimpleName => Receiver is SimpleNameSyntax || Receiver is VB.SimpleNameSyntax;
 
         public SemanticModel SemanticModel { get; }
         public int Position { get; }

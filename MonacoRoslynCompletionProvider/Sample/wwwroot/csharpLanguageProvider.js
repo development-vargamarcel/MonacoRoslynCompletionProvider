@@ -1,9 +1,18 @@
 
+/**
+ * Connects Monaco to the Roslyn completion service for one language ("csharp" or "vb").
+ *
+ * Like an LSP client (e.g. monaco-languageclient), every request honours Monaco's cancellation token: when Monaco
+ * drops a stale request (the user kept typing, moved the mouse, closed the widget) the HTTP request is aborted, so the
+ * server stops working on it instead of computing results nobody will see.
+ */
 class CSharpLanguageProvider {
-    constructor(assemblies = [], baseUrl = '/completion') {
+    constructor(assemblies = [], baseUrl = '/completion', languageId = 'csharp') {
         this.assemblies = assemblies;
         this.baseUrl = baseUrl;
+        this.languageId = languageId;
         this.pendingRequests = 0;
+        this.disposables = [];
         this.mapTagToKind = {
             'Class': monaco.languages.CompletionItemKind.Class,
             'Delegate': monaco.languages.CompletionItemKind.Function,
@@ -35,19 +44,29 @@ class CSharpLanguageProvider {
      * @param {string} endpoint - The API endpoint (relative to baseUrl).
      * @param {object} request - The request body.
      */
-    async sendRequest(endpoint, request) {
+    async sendRequest(endpoint, request, token) {
+        if (token && token.isCancellationRequested) return null;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const subscription = token && controller ? token.onCancellationRequested(() => controller.abort()) : null;
         try {
             // Trigger loading event (can be hooked into UI later). A counter keeps the indicator
             // visible until the last of several overlapping requests has finished.
             this.pendingRequests++;
             this.onLoading(true);
-            const response = await axios.post(`${this.baseUrl}/${endpoint}`, request);
+            request.Language = this.languageId;
+            const response = await axios.post(`${this.baseUrl}/${endpoint}`, request,
+                controller ? { signal: controller.signal } : undefined);
+            if (token && token.isCancellationRequested) return null;
             return response;
         } catch (error) {
+            if ((controller && controller.signal.aborted) || (axios.isCancel && axios.isCancel(error))) {
+                return null; // cancelled on purpose: not an error
+            }
             console.warn(`Failed to perform request: ${endpoint}`, error);
             this.onError(`Request failed: ${endpoint}`);
             return null;
         } finally {
+            if (subscription) subscription.dispose();
             this.pendingRequests = Math.max(0, this.pendingRequests - 1);
             this.onLoading(this.pendingRequests > 0);
         }
@@ -69,39 +88,55 @@ class CSharpLanguageProvider {
      * Registers all providers with Monaco.
      */
     register() {
-        monaco.languages.registerCompletionItemProvider('csharp', {
-            triggerCharacters: [".", " "],
-            provideCompletionItems: (model, position) => this.provideCompletionItems(model, position),
-            resolveCompletionItem: (item, token) => this.resolveCompletionItem(item, token)
-        });
+        const lang = this.languageId;
+        const add = (d) => this.disposables.push(d);
 
-        monaco.languages.registerSignatureHelpProvider('csharp', {
+        add(monaco.languages.registerCompletionItemProvider(lang, {
+            // The server asks Roslyn whether a trigger character should open the list (a space only does after
+            // "new", "As", ...), so these can stay broad without flooding the editor.
+            triggerCharacters: [".", " ", "<", "("],
+            provideCompletionItems: (model, position, context, token) => this.provideCompletionItems(model, position, context, token),
+            resolveCompletionItem: (item, token) => this.resolveCompletionItem(item, token)
+        }));
+
+        add(monaco.languages.registerSignatureHelpProvider(lang, {
             signatureHelpTriggerCharacters: ["("],
             signatureHelpRetriggerCharacters: [","],
             provideSignatureHelp: (model, position, token, context) => this.provideSignatureHelp(model, position, token, context)
-        });
+        }));
 
-        monaco.languages.registerHoverProvider('csharp', {
-            provideHover: (model, position) => this.provideHover(model, position)
-        });
+        add(monaco.languages.registerHoverProvider(lang, {
+            provideHover: (model, position, token) => this.provideHover(model, position, token)
+        }));
 
-        monaco.languages.registerDocumentFormattingEditProvider('csharp', {
+        add(monaco.languages.registerDocumentFormattingEditProvider(lang, {
             provideDocumentFormattingEdits: (model, options, token) => this.provideDocumentFormattingEdits(model, options, token)
-        });
+        }));
 
-        monaco.languages.registerDocumentRangeFormattingEditProvider('csharp', {
+        add(monaco.languages.registerDocumentRangeFormattingEditProvider(lang, {
             provideDocumentRangeFormattingEdits: (model, range, options, token) => this.provideDocumentRangeFormattingEdits(model, range, options, token)
-        });
+        }));
 
-        monaco.languages.registerDefinitionProvider('csharp', {
+        add(monaco.languages.registerDefinitionProvider(lang, {
             provideDefinition: (model, position, token) => this.provideDefinition(model, position, token)
-        });
+        }));
 
-        monaco.languages.registerRenameProvider('csharp', {
+        add(monaco.languages.registerRenameProvider(lang, {
             provideRenameEdits: (model, position, newName, token) => this.provideRenameEdits(model, position, newName, token)
-        });
+        }));
 
-        monaco.editor.onDidCreateModel((model) => this.setupValidation(model));
+        // Validate models of this language only, including ones that already exist or switch language later.
+        add(monaco.editor.onDidCreateModel((model) => this.setupValidation(model)));
+        for (const model of monaco.editor.getModels()) {
+            this.setupValidation(model);
+        }
+    }
+
+    /** Unregisters every provider and stops validating. */
+    dispose() {
+        for (const d of this.disposables.splice(0)) {
+            try { d.dispose(); } catch (e) { /* already disposed */ }
+        }
     }
 
     async provideRenameEdits(model, position, newName, token) {
@@ -112,7 +147,7 @@ class CSharpLanguageProvider {
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("rename", request);
+        let resultQ = await this.sendRequest("rename", request, token);
 
         if (resultQ && resultQ.data && resultQ.data.changesInDocument) {
             let edits = [];
@@ -152,7 +187,7 @@ class CSharpLanguageProvider {
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("definition", request);
+        let resultQ = await this.sendRequest("definition", request, token);
 
         if (resultQ && resultQ.data && resultQ.data.definitions) {
             let definitions = [];
@@ -181,7 +216,7 @@ class CSharpLanguageProvider {
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("format", request);
+        let resultQ = await this.sendRequest("format", request, token);
         return this.mapFormatEdits(model, resultQ);
     }
 
@@ -193,7 +228,7 @@ class CSharpLanguageProvider {
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("format", request);
+        let resultQ = await this.sendRequest("format", request, token);
         return this.mapFormatEdits(model, resultQ);
     }
 
@@ -221,7 +256,7 @@ class CSharpLanguageProvider {
         return [];
     }
 
-    async provideCompletionItems(model, position) {
+    async provideCompletionItems(model, position, context, token) {
         let suggestions = [];
 
         let request = {
@@ -229,30 +264,52 @@ class CSharpLanguageProvider {
             Position: model.getOffsetAt(position),
             Assemblies: this.assemblies
         };
+        // LSP-style completion context: lets the server skip characters Roslyn wouldn't complete on.
+        if (context && context.triggerKind === monaco.languages.CompletionTriggerKind.TriggerCharacter && context.triggerCharacter) {
+            request.TriggerCharacter = context.triggerCharacter;
+        }
 
-        let resultQ = await this.sendRequest("complete", request);
+        let resultQ = await this.sendRequest("complete", request, token);
 
         if (resultQ && resultQ.data) {
+            const word = model.getWordUntilPosition(position);
+            const defaultRange = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
             for (let elem of resultQ.data) {
                 let kind = monaco.languages.CompletionItemKind.Function;
                 if (elem.tag && this.mapTagToKind[elem.tag]) {
                     kind = this.mapTagToKind[elem.tag];
                 }
-                suggestions.push({
+                // Replace exactly the span Roslyn computed (e.g. includes "@" or the text after the caret).
+                let range = defaultRange;
+                if (typeof elem.offsetFrom === 'number' && typeof elem.offsetTo === 'number' && elem.offsetTo >= request.Position) {
+                    const start = model.getPositionAt(elem.offsetFrom);
+                    const end = model.getPositionAt(elem.offsetTo);
+                    if (start.lineNumber === position.lineNumber && end.lineNumber === position.lineNumber) {
+                        range = new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column);
+                    }
+                }
+                const item = {
                     label: {
                         label: elem.suggestion,
+                        detail: elem.inlineDescription ? ` ${elem.inlineDescription}` : undefined,
                         description: elem.description || ""
                     },
                     kind: kind,
                     insertText: elem.suggestion,
+                    range: range,
                     // Store context for resolve
                     _roslynContext: {
                         Code: request.Code,
                         Position: request.Position,
                         Assemblies: this.assemblies,
-                        Suggestion: elem.suggestion
+                        Suggestion: elem.suggestion,
+                        TriggerCharacter: request.TriggerCharacter // lets the server reuse the cached list
                     }
-                });
+                };
+                if (elem.sortText) item.sortText = elem.sortText;
+                if (elem.filterText) item.filterText = elem.filterText;
+                if (elem.preselect) item.preselect = true;
+                suggestions.push(item);
             }
         }
 
@@ -267,10 +324,11 @@ class CSharpLanguageProvider {
             Code: context.Code,
             Position: context.Position,
             Assemblies: context.Assemblies,
-            Suggestion: context.Suggestion
+            Suggestion: context.Suggestion,
+            TriggerCharacter: context.TriggerCharacter
         };
 
-        let resultQ = await this.sendRequest("resolve", request);
+        let resultQ = await this.sendRequest("resolve", request, token);
 
         if (resultQ && resultQ.data && resultQ.data.description) {
             if (typeof item.label === 'string') {
@@ -294,7 +352,7 @@ class CSharpLanguageProvider {
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("signature", request);
+        let resultQ = await this.sendRequest("signature", request, token);
         if (!resultQ || !resultQ.data) return;
 
         let signatures = [];
@@ -328,14 +386,14 @@ class CSharpLanguageProvider {
         };
     }
 
-    async provideHover(model, position) {
+    async provideHover(model, position, token) {
         let request = {
             Code: model.getValue(),
             Position: model.getOffsetAt(position),
             Assemblies: this.assemblies
         };
 
-        let resultQ = await this.sendRequest("hover", request);
+        let resultQ = await this.sendRequest("hover", request, token);
 
         if (resultQ && resultQ.data) {
             let posStart = model.getPositionAt(resultQ.data.offsetFrom);
@@ -353,31 +411,53 @@ class CSharpLanguageProvider {
     }
 
     setupValidation(model) {
-        // State is kept per model so several editors don't cancel each other's validation,
-        // and a slow, outdated response can't overwrite the markers of newer content.
+        // Every model is tracked (its language can change later), but only models of this provider's language are
+        // validated. State is kept per model so several editors don't cancel each other's validation, and a slow,
+        // outdated response can't overwrite the markers of newer content.
+        if (!this.validatedModels) this.validatedModels = new WeakSet();
+        if (this.validatedModels.has(model)) return;
+        this.validatedModels.add(model);
+
+        const owner = `roslyn-${this.languageId}`;
         let validationHandle = null;
         let validationRun = 0;
+        let inFlight = null; // cancellation source of the request still running, if any
+
+        const isMine = () => !model.isDisposed() && model.getLanguageId() === this.languageId;
+
+        const cancelInFlight = () => {
+            if (inFlight) {
+                inFlight.cancel();
+                inFlight = null;
+            }
+        };
 
         const validate = async () => {
+            if (!isMine()) return;
             const run = ++validationRun;
+            cancelInFlight();
+            const source = new monaco.CancellationTokenSource();
+            inFlight = source;
             let request = {
                 Code: model.getValue(),
                 Assemblies: this.assemblies
             };
 
-            let resultQ = await this.sendRequest("codeCheck", request);
+            let resultQ = await this.sendRequest("codeCheck", request, source.token);
+            if (inFlight === source) inFlight = null;
+            source.dispose();
 
-            if (run !== validationRun || model.isDisposed()) {
+            if (run !== validationRun || !isMine() || !resultQ) {
                 return;
             }
 
             let markers = [];
-            if (resultQ && resultQ.data) {
+            if (resultQ.data) {
                 for (let elem of resultQ.data) {
                     let posStart = model.getPositionAt(elem.offsetFrom);
                     let posEnd = model.getPositionAt(elem.offsetTo);
                     markers.push({
-                        severity: elem.severity, // Ensure this maps correctly to Monaco severity
+                        severity: elem.severity, // CodeCheckSeverity values match monaco.MarkerSeverity
                         startLineNumber: posStart.lineNumber,
                         startColumn: posStart.column,
                         endLineNumber: posEnd.lineNumber,
@@ -387,20 +467,42 @@ class CSharpLanguageProvider {
                     });
                 }
             }
-            monaco.editor.setModelMarkers(model, 'csharp', markers);
+            monaco.editor.setModelMarkers(model, owner, markers);
 
             // Notify validation complete (can be hooked into UI)
-            this.onValidationComplete(markers);
+            this.onValidationComplete(markers, model);
         };
 
-        model.onWillDispose(() => clearTimeout(validationHandle));
-
-        model.onDidChangeContent(() => {
-            monaco.editor.setModelMarkers(model, 'csharp', []);
+        const schedule = (delay) => {
             validationRun++; // invalidate any request still in flight
+            cancelInFlight();
             clearTimeout(validationHandle);
-            validationHandle = setTimeout(() => validate(), 500);
-        });
+            validationHandle = setTimeout(() => validate(), delay);
+        };
+
+        const subscriptions = [
+            model.onWillDispose(() => {
+                clearTimeout(validationHandle);
+                cancelInFlight();
+            }),
+            model.onDidChangeContent(() => {
+                if (!isMine()) return;
+                // Keep the old markers until the new ones arrive (they're shifted with the text by Monaco), so
+                // squiggles don't flicker on every keystroke.
+                schedule(500);
+            }),
+            model.onDidChangeLanguage(() => {
+                if (isMine()) {
+                    schedule(0);
+                } else {
+                    validationRun++;
+                    cancelInFlight();
+                    clearTimeout(validationHandle);
+                    monaco.editor.setModelMarkers(model, owner, []);
+                }
+            })
+        ];
+        this.disposables.push({ dispose: () => subscriptions.forEach(s => s.dispose()) });
 
         // Initial validation
         validate();
@@ -409,15 +511,25 @@ class CSharpLanguageProvider {
     /**
      * Placeholder for validation complete event.
      * @param {Array} markers
+     * @param {object} model the validated Monaco model
      */
-    onValidationComplete(markers) {}
+    onValidationComplete(markers, model) {}
 }
 
 // Global instance for convenience and backward compatibility
 var csharpProviderInstance;
 
-function registerCsharpProvider(assemblies = []) {
-    csharpProviderInstance = new CSharpLanguageProvider(assemblies);
+function registerCsharpProvider(assemblies = [], baseUrl = '/completion') {
+    csharpProviderInstance = new CSharpLanguageProvider(assemblies, baseUrl, 'csharp');
     csharpProviderInstance.register();
     return csharpProviderInstance;
+}
+
+/**
+ * Registers Roslyn IntelliSense for Visual Basic models (Monaco language id "vb").
+ */
+function registerVbProvider(assemblies = [], baseUrl = '/completion') {
+    const provider = new CSharpLanguageProvider(assemblies, baseUrl, 'vb');
+    provider.register();
+    return provider;
 }
