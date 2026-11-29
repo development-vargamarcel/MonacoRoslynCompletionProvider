@@ -22,19 +22,19 @@ namespace MonacoRoslynCompletionProvider.Logic
                 if (node is InvocationExpressionSyntax invocation && invocation.ArgumentList.Span.Contains(position))
                 {
                     var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
-                    return new InvocationContext(semanticModel, position, invocation.Expression, invocation.ArgumentList, cancellationToken);
+                    return new InvocationContext(semanticModel, position, invocation.Expression, invocation.ArgumentList, cancellationToken) { IsInStaticContext = IsStaticContext(semanticModel, position) };
                 }
 
                 if (node is BaseObjectCreationExpressionSyntax objectCreation && (objectCreation.ArgumentList?.Span.Contains(position) ?? false))
                 {
                     var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
-                    return new InvocationContext(semanticModel, position, objectCreation, objectCreation.ArgumentList, cancellationToken);
+                    return new InvocationContext(semanticModel, position, objectCreation, objectCreation.ArgumentList, cancellationToken) { IsInStaticContext = IsStaticContext(semanticModel, position) };
                 }
 
                 if (node is AttributeSyntax attributeSyntax && (attributeSyntax.ArgumentList?.Span.Contains(position) ?? false))
                 {
                     var semanticModel = await document.GetSemanticModelAsync(cancellationToken);
-                    return new InvocationContext(semanticModel, position, attributeSyntax, attributeSyntax.ArgumentList, cancellationToken);
+                    return new InvocationContext(semanticModel, position, attributeSyntax, attributeSyntax.ArgumentList, cancellationToken) { IsInStaticContext = IsStaticContext(semanticModel, position) };
                 }
 
                 node = node.Parent;
@@ -48,7 +48,22 @@ namespace MonacoRoslynCompletionProvider.Logic
         public SyntaxNode Receiver { get; }
         public IEnumerable<TypeInfo> ArgumentTypes { get; }
         public IEnumerable<SyntaxToken> Separators { get; }
-        public bool IsInStaticContext { get; }
+        public bool IsInStaticContext { get; private set; }
+
+        /// <summary>
+        /// Determines whether <paramref name="position"/> is inside a static member (lambdas and non-static
+        /// local functions inherit the static-ness of the member that contains them).
+        /// </summary>
+        private static bool IsStaticContext(SemanticModel semanticModel, int position)
+        {
+            var symbol = semanticModel.GetEnclosingSymbol(position);
+            while (symbol is IMethodSymbol method &&
+                   (method.MethodKind == MethodKind.AnonymousFunction || (method.MethodKind == MethodKind.LocalFunction && !method.IsStatic)))
+            {
+                symbol = symbol.ContainingSymbol;
+            }
+            return symbol?.IsStatic ?? false;
+        }
 
         public InvocationContext(SemanticModel semModel, int position, SyntaxNode receiver, ArgumentListSyntax argList, CancellationToken cancellationToken)
         {

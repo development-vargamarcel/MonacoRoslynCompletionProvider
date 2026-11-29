@@ -51,7 +51,8 @@ namespace MonacoRoslynCompletionProvider
                 default:
                     // Try GetSymbolInfo
                     var symbolInfo = semanticModel.GetSymbolInfo(expressionNode, cancellationToken);
-                    symbol = symbolInfo.Symbol;
+                    // Fall back to the best candidate when binding was ambiguous or failed (e.g. wrong argument count).
+                    symbol = symbolInfo.Symbol ?? symbolInfo.CandidateSymbols.FirstOrDefault();
 
                     // If null, maybe it is a type? e.g. "Guid" in "Guid.NewGuid()"
                     if (symbol == null && expressionNode is IdentifierNameSyntax)

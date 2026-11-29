@@ -10,6 +10,7 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MonacoRoslynCompletionProvider
@@ -65,7 +66,9 @@ namespace MonacoRoslynCompletionProvider
 
             var projectInfo = ProjectInfo.Create(ProjectId.CreateNewId(), VersionStamp.Create(), "TempProject", "TempProject", LanguageNames.CSharp)
                 .WithMetadataReferences(references)
-                .WithParseOptions(new CSharpParseOptions(LanguageVersion.Latest, DocumentationMode.Diagnose))
+                // Parse (not Diagnose): doc comments are still available for hover/signature help, but the editor isn't
+                // flooded with CS1591 "Missing XML comment" warnings on every public member.
+                .WithParseOptions(new CSharpParseOptions(LanguageVersion.Latest, DocumentationMode.Parse))
                 .WithCompilationOptions(new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
             _project = _workspace.AddProject(projectInfo);
@@ -88,9 +91,13 @@ namespace MonacoRoslynCompletionProvider
             }
         }
 
-        public async Task<CompletionDocument> CreateDocument(string code, OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, bool includeDiagnostics = false)
+        public Task<CompletionDocument> CreateDocument(string code, OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, bool includeDiagnostics = false)
+            => CreateDocument(code, outputKind, includeDiagnostics, CancellationToken.None);
+
+        public async Task<CompletionDocument> CreateDocument(string code, OutputKind outputKind, bool includeDiagnostics, CancellationToken cancellationToken)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(CompletionWorkspace));
+            cancellationToken.ThrowIfCancellationRequested();
 
             var project = _workspace.CurrentSolution.GetProject(_project.Id);
 
@@ -101,11 +108,11 @@ namespace MonacoRoslynCompletionProvider
             }
 
             var document = project.AddDocument("MyFile.cs", SourceText.From(code ?? string.Empty));
-            var compilation = await document.Project.GetCompilationAsync();
-            var st = await document.GetSyntaxTreeAsync();
+            var compilation = await document.Project.GetCompilationAsync(cancellationToken);
+            var st = await document.GetSyntaxTreeAsync(cancellationToken);
             var semanticModel = compilation.GetSemanticModel(st, true);
 
-            var diagnostics = includeDiagnostics ? compilation.GetDiagnostics() : ImmutableArray<Diagnostic>.Empty;
+            var diagnostics = includeDiagnostics ? compilation.GetDiagnostics(cancellationToken) : ImmutableArray<Diagnostic>.Empty;
 
             return new CompletionDocument(document, semanticModel, diagnostics);
         }
