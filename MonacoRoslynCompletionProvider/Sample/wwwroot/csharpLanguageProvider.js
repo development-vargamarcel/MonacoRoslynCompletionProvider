@@ -3,7 +3,7 @@ class CSharpLanguageProvider {
     constructor(assemblies = [], baseUrl = '/completion') {
         this.assemblies = assemblies;
         this.baseUrl = baseUrl;
-        this.validationHandle = null;
+        this.pendingRequests = 0;
         this.mapTagToKind = {
             'Class': monaco.languages.CompletionItemKind.Class,
             'Delegate': monaco.languages.CompletionItemKind.Function,
@@ -37,7 +37,9 @@ class CSharpLanguageProvider {
      */
     async sendRequest(endpoint, request) {
         try {
-            // Trigger loading event (can be hooked into UI later)
+            // Trigger loading event (can be hooked into UI later). A counter keeps the indicator
+            // visible until the last of several overlapping requests has finished.
+            this.pendingRequests++;
             this.onLoading(true);
             const response = await axios.post(`${this.baseUrl}/${endpoint}`, request);
             return response;
@@ -46,7 +48,8 @@ class CSharpLanguageProvider {
             this.onError(`Request failed: ${endpoint}`);
             return null;
         } finally {
-            this.onLoading(false);
+            this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+            this.onLoading(this.pendingRequests > 0);
         }
     }
 
@@ -137,7 +140,8 @@ class CSharpLanguageProvider {
         }
 
         return {
-            edits: []
+            edits: [],
+            rejectReason: "This element can't be renamed."
         };
     }
 
@@ -349,13 +353,23 @@ class CSharpLanguageProvider {
     }
 
     setupValidation(model) {
+        // State is kept per model so several editors don't cancel each other's validation,
+        // and a slow, outdated response can't overwrite the markers of newer content.
+        let validationHandle = null;
+        let validationRun = 0;
+
         const validate = async () => {
+            const run = ++validationRun;
             let request = {
                 Code: model.getValue(),
                 Assemblies: this.assemblies
             };
 
             let resultQ = await this.sendRequest("codeCheck", request);
+
+            if (run !== validationRun || model.isDisposed()) {
+                return;
+            }
 
             let markers = [];
             if (resultQ && resultQ.data) {
@@ -379,10 +393,13 @@ class CSharpLanguageProvider {
             this.onValidationComplete(markers);
         };
 
+        model.onWillDispose(() => clearTimeout(validationHandle));
+
         model.onDidChangeContent(() => {
             monaco.editor.setModelMarkers(model, 'csharp', []);
-            clearTimeout(this.validationHandle);
-            this.validationHandle = setTimeout(() => validate(), 500);
+            validationRun++; // invalidate any request still in flight
+            clearTimeout(validationHandle);
+            validationHandle = setTimeout(() => validate(), 500);
         });
 
         // Initial validation

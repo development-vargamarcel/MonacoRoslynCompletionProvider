@@ -17,9 +17,26 @@ app.UseExceptionHandler(exceptionHandlerApp =>
         var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
         var exceptionHandlerPathFeature = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>();
 
-        if (exceptionHandlerPathFeature?.Error != null)
+        var error = exceptionHandlerPathFeature?.Error;
+
+        // The client went away (e.g. Monaco cancelled a stale completion request): nothing to report.
+        if (error is OperationCanceledException && context.RequestAborted.IsCancellationRequested)
         {
-            logger.LogError(exceptionHandlerPathFeature.Error, "Unhandled exception occurred.");
+            return;
+        }
+
+        // Invalid input (bad position, bad format range, invalid rename target name, malformed JSON) is the caller's fault.
+        if (error is ArgumentException || error is BadHttpRequestException)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsJsonAsync(new { error = error.Message });
+            return;
+        }
+
+        if (error != null)
+        {
+            logger.LogError(error, "Unhandled exception occurred.");
         }
 
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
@@ -28,44 +45,63 @@ app.UseExceptionHandler(exceptionHandlerApp =>
     });
 });
 
-app.MapPost("/completion/complete", async ([FromBody] TabCompletionRequest request, ICompletionService completionService) =>
+// Translate expected failures into proper responses before they reach the exception handler
+// (which would log them as unhandled errors).
+var completion = app.MapGroup("/completion").AddEndpointFilter(async (context, next) =>
 {
-    return await completionService.GetTabCompletion(request);
+    try
+    {
+        return await next(context);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+    catch (OperationCanceledException) when (context.HttpContext.RequestAborted.IsCancellationRequested)
+    {
+        // The client cancelled (e.g. Monaco dropped a stale completion request).
+        return Results.Empty;
+    }
 });
 
-app.MapPost("/completion/resolve", async ([FromBody] CompletionResolveRequest request, ICompletionService completionService) =>
+completion.MapPost("/complete", async ([FromBody] TabCompletionRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetCompletionResolve(request);
+    return await completionService.GetTabCompletion(request, cancellationToken);
 });
 
-app.MapPost("/completion/signature", async ([FromBody] SignatureHelpRequest request, ICompletionService completionService) =>
+completion.MapPost("/resolve", async ([FromBody] CompletionResolveRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetSignatureHelp(request);
+    return await completionService.GetCompletionResolve(request, cancellationToken);
 });
 
-app.MapPost("/completion/hover", async ([FromBody] HoverInfoRequest request, ICompletionService completionService) =>
+completion.MapPost("/signature", async ([FromBody] SignatureHelpRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetHoverInformation(request);
+    return await completionService.GetSignatureHelp(request, cancellationToken);
 });
 
-app.MapPost("/completion/codeCheck", async ([FromBody] CodeCheckRequest request, ICompletionService completionService) =>
+completion.MapPost("/hover", async ([FromBody] HoverInfoRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetCodeCheckResults(request);
+    return await completionService.GetHoverInformation(request, cancellationToken);
 });
 
-app.MapPost("/completion/format", async ([FromBody] CodeFormatRequest request, ICompletionService completionService) =>
+completion.MapPost("/codeCheck", async ([FromBody] CodeCheckRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetCodeFormatting(request);
+    return await completionService.GetCodeCheckResults(request, cancellationToken);
 });
 
-app.MapPost("/completion/definition", async ([FromBody] GoToDefinitionRequest request, ICompletionService completionService) =>
+completion.MapPost("/format", async ([FromBody] CodeFormatRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetGoToDefinition(request);
+    return await completionService.GetCodeFormatting(request, cancellationToken);
 });
 
-app.MapPost("/completion/rename", async ([FromBody] RenameRequest request, ICompletionService completionService) =>
+completion.MapPost("/definition", async ([FromBody] GoToDefinitionRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
 {
-    return await completionService.GetRename(request);
+    return await completionService.GetGoToDefinition(request, cancellationToken);
+});
+
+completion.MapPost("/rename", async ([FromBody] RenameRequest request, ICompletionService completionService, CancellationToken cancellationToken) =>
+{
+    return await completionService.GetRename(request, cancellationToken);
 });
 
 app.UseFileServer();

@@ -51,7 +51,10 @@ namespace MonacoRoslynCompletionProvider
             TextSpan? span = null;
             if (request.Start > 0 || request.End > 0)
             {
-                span = TextSpan.FromBounds(request.Start, request.End);
+                var length = Document.TryGetText(out var text) ? text.Length : int.MaxValue;
+                var start = System.Math.Min(request.Start, length);
+                var end = System.Math.Min(request.End, length);
+                span = TextSpan.FromBounds(start, end);
             }
             return CodeFormatProvider.Provide(Document, span, cancellationToken);
         }

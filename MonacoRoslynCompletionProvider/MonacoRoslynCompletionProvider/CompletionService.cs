@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging;
 using MonacoRoslynCompletionProvider.Api;
 using System;
+using Microsoft.CodeAnalysis;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Linq;
@@ -13,7 +15,9 @@ namespace MonacoRoslynCompletionProvider
         private readonly ILogger<CompletionService> _logger;
         // Cache workspaces to avoid expensive re-creation.
         // Note: For a real-world scenario with many different assembly combinations, use IMemoryCache with eviction.
-        private readonly ConcurrentDictionary<string, CompletionWorkspace> _workspaceCache = new();
+        // Lazy<> guarantees a single CompletionWorkspace per key even when many requests race on a cold cache
+        // (ConcurrentDictionary.GetOrAdd may run the factory several times and would leak the extra workspaces).
+        private readonly ConcurrentDictionary<string, Lazy<CompletionWorkspace>> _workspaceCache = new();
 
         public CompletionService(ILogger<CompletionService> logger)
         {
@@ -24,7 +28,10 @@ namespace MonacoRoslynCompletionProvider
         {
             foreach (var workspace in _workspaceCache.Values)
             {
-                workspace.Dispose();
+                if (workspace.IsValueCreated)
+                {
+                    workspace.Value.Dispose();
+                }
             }
             _workspaceCache.Clear();
         }
@@ -79,11 +86,17 @@ namespace MonacoRoslynCompletionProvider
 
         private async Task<TResult> ExecuteRequest<TResult>(IRequestWithCode request, string operationName, Func<CompletionDocument, CancellationToken, Task<TResult>> action, bool checkPosition, bool includeDiagnostics, CancellationToken cancellationToken)
         {
+            // Invalid input is the caller's problem: throw it without logging an error.
+            ValidateRequest(request, checkPosition);
+
             try
             {
-                ValidateRequest(request, checkPosition);
                 var document = await GetDocument(request, includeDiagnostics, cancellationToken);
                 return await action(document, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -107,15 +120,44 @@ namespace MonacoRoslynCompletionProvider
                       throw new ArgumentOutOfRangeException(nameof(posRequest.Position), "Position is outside the code bounds.");
                  }
             }
+
+            if (request is CodeFormatRequest formatRequest)
+            {
+                if (formatRequest.Start < 0 || formatRequest.End < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(formatRequest.Start), "Format range must be non-negative.");
+                }
+                if (formatRequest.End < formatRequest.Start)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(formatRequest.End), "Format range end must not be before its start.");
+                }
+            }
+
+            if (request is RenameRequest renameRequest && !RenameProvider.IsValidIdentifier(renameRequest.NewName))
+            {
+                throw new ArgumentException($"'{renameRequest.NewName}' is not a valid C# identifier.", nameof(renameRequest.NewName));
+            }
         }
 
         private async Task<CompletionDocument> GetDocument(IRequestWithCode request, bool includeDiagnostics, CancellationToken cancellationToken)
         {
             var key = string.Join(";", request.Assemblies?.OrderBy(x => x) ?? Enumerable.Empty<string>());
 
-            var workspace = _workspaceCache.GetOrAdd(key, _ => new CompletionWorkspace(request.Assemblies, _logger));
+            var lazy = _workspaceCache.GetOrAdd(key, _ => new Lazy<CompletionWorkspace>(() => new CompletionWorkspace(request.Assemblies, _logger), LazyThreadSafetyMode.ExecutionAndPublication));
 
-            return await workspace.CreateDocument(request.Code, includeDiagnostics: includeDiagnostics);
+            CompletionWorkspace workspace;
+            try
+            {
+                workspace = lazy.Value;
+            }
+            catch
+            {
+                // Don't cache a failed initialization forever.
+                _workspaceCache.TryRemove(new KeyValuePair<string, Lazy<CompletionWorkspace>>(key, lazy));
+                throw;
+            }
+
+            return await workspace.CreateDocument(request.Code, OutputKind.DynamicallyLinkedLibrary, includeDiagnostics, cancellationToken);
         }
     }
 }
